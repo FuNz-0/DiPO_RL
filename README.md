@@ -6,15 +6,14 @@
 
 <p>
 <a href="#-tldr"><img alt="RLVR" src="https://img.shields.io/badge/Task-RLVR-6f42c1"></a>
-<a href="#-method"><img alt="Method" src="https://img.shields.io/badge/Method-Perplexity%20Disentanglement-0b7285"></a>
 <a href="#-results"><img alt="Benchmarks" src="https://img.shields.io/badge/Eval-AIME%20%7C%20MATH%20%7C%20BFCLv3-e8590c"></a>
 <img alt="Venue" src="https://img.shields.io/badge/NeurIPS-2026-b5179e">
 <img alt="Framework" src="https://img.shields.io/badge/Built%20on-veRL-1c7ed6">
 </p>
 
-*Most rollouts in RLVR sit at the two extremes: all-wrong groups that get no signal, and all-correct groups that get no signal either. DiPO turns perplexity into a fine-grained knob that tells you **which** of those dead groups is worth pushing, and **which way** to push it.*
+*In RLVR, huge numbers of rollouts sit at the two extremes — all-wrong groups that get no signal, and all-correct groups that get no signal either. DiPO gives those dead groups a direction using perplexity, and improves reasoning and tool-calling accuracy across model scales.*
 
-[Overview](#-tldr) · [Motivation](#-two-dead-zones-in-rlvr) · [Method](#-method) · [Theory](#-why-it-works) · [Results](#-results) · [Citation](#-citation)
+[Overview](#-tldr) · [Motivation](#-two-dead-zones-in-rlvr) · [How it works](#-how-it-works) · [Results](#-results) · [Citation](#-citation)
 
 </div>
 
@@ -22,10 +21,10 @@
 
 ## 🔥 TL;DR
 
-- **Problem.** GRPO-style group advantages vanish on extreme groups. When all $G$ rollouts of a query are wrong (hard) or all are right (easy), the normalized advantage is exactly zero — so a **large share of every batch produces no gradient at all** — precisely where exploration (hard) and exploitation (easy) are needed most.
-- **Observation.** Perplexity carries the missing signal: trajectories the policy is *unsure* about (high PPL) live in the exploration regime, confident ones (low PPL) in the exploitation regime. But PPL is also a *noisy, coarse* signal — naively using it as a reward destabilizes training.
-- **Method.** **DiPO** = **PSD** (Perplexity Space Disentangling) + **BRR** (Bidirectional Reward Reallocation). PSD estimates an online threshold $\tau^\ast$ that splits the PPL axis into an *exploitation space* (EiS) and an *exploration space* (ErS), with a statistical gate that only activates when PPL is genuinely correlated with correctness. BRR then reallocates **exactly one reward per degenerate group**, flipping the max-PPL sample to push entropy up (hard-in-EiS) or down (easy-in-ErS).
-- **Result.** Consistent gains over GRPO / DAPO / DAPO+EL / CDE on three base models: **+1.12**, **+1.56**, **+0.83** average points, and **+4.75** Multi-Turn accuracy on BFCLv3.
+- **Problem.** GRPO-style group advantages vanish on extreme groups. When all $G$ rollouts of a query are wrong (hard) or all are right (easy), the normalized advantage is exactly zero — a large share of every batch produces no gradient at all, precisely where exploration (hard) and exploitation (easy) are needed most.
+- **Observation.** Perplexity carries the missing signal: trajectories the policy is *unsure* about (high PPL) are exploring, confident ones (low PPL) are exploiting. But raw PPL is a noisy, coarse signal — using it directly as a reward destabilizes training.
+- **Idea.** DiPO disentangles the PPL space into an **exploitation** and an **exploration** subspace, then reallocates **exactly one reward per dead group** — flipping the max-PPL sample so the policy is pushed to explore (hard group in the low-PPL space) or to commit (easy group in the high-PPL space).
+- **Result.** Consistent gains over GRPO / DAPO / DAPO+EL / CDE on three base models: **+1.12**, **+1.56**, **+0.83** average points, **+2.92 / +4.92** on AIME24, and **+4.75** Multi-Turn accuracy on BFCLv3.
 
 <div align="center">
 <img src="assets/fig2-method.png" width="92%" alt="DiPO overview">
@@ -35,13 +34,13 @@
 
 ## 🎯 Two dead zones in RLVR
 
-With $G$-sampling and a binary verifiable reward $R(o,a)\in\{0,1\}$, the group-normalized advantage is
+With $G$-sampling and a binary verifiable reward, the group-normalized advantage is
 
 $$
 \hat A_i=\frac{R(o_i,a)-\mathrm{mean}(\{R\})}{\mathrm{std}(\{R\})}.
 $$
 
-If every sample in the group is wrong (mean $=0$) or every sample is right (mean $=1$), the denominator kills the signal: $\hat A_i = 0$ for all $i$. These are the **hard** and **easy** groups, and they are not a corner case: the easy and hard bands together occupy a substantial share of every batch throughout DAPO training (Figure 1a). The result is two distinct pathologies:
+If every sample in the group is wrong (mean $=0$) or every sample is right (mean $=1$), the denominator kills the signal: $\hat A_i = 0$ for all $i$. These are the **hard** and **easy** groups, and they are not a corner case — the easy and hard bands together occupy a substantial share of every batch throughout DAPO training (Figure 1a). The result is two distinct pathologies:
 
 1. **Dead gradients.** The groups that most need exploration (all wrong) and consolidation (all correct) are exactly the ones that contribute nothing.
 2. **Undirected shaping.** Existing PPL-reward methods push *all* hard samples toward high PPL and *all* easy samples toward low PPL. That is too coarse: it wastes exploration on hard samples that are already exploring, and forces exploitation onto easy samples that are already confident.
@@ -54,94 +53,20 @@ The key empirical fact (Figure 1b–c): the PPL distributions of correct and inc
 
 ---
 
-## 🧩 Method
+## 🧩 How it works
 
 DiPO is a thin, drop-in layer on top of DAPO. It never touches the verifiable reward; it only decides **where** to inject a perplexity signal and **how much**.
 
-### 1. Perplexity Space Disentangling (PSD)
+**1. Find the boundary.** An online estimate over the last two batches picks the perplexity threshold that best separates correct from incorrect rollouts, and is only activated when the correlation is statistically convincing. The two sides become an *exploitation space* (EiS, low PPL) and an *exploration space* (ErS, high PPL).
 
-For a response $o^i$ generated by $\pi_\theta$,
-
-$$
-p^i=\exp\!\left(-\frac{1}{T}\sum_{t=1}^{T}\log \pi_\theta(o^i_t \mid q,o_{<t})\right).
-$$
-
-High $p^i$ ⇒ the policy is improvising (exploration); low $p^i$ ⇒ the policy is reciting (exploitation). PSD finds the threshold $\tau$ that makes this split *maximally predictive of correctness*:
-
-$$
-\tau^\ast=\arg\min_{\tau}\ \frac{1}{|Q|}\sum_{(r_i,p_i)\in Q}\bigl|r_i-\mathbb{I}(p_i<\tau)\bigr|
-\quad\text{s.t.}\quad \Delta_{\mathrm{EiS}}(\tau)>0,\ \ \Delta_{\mathrm{ErS}}(\tau)>0 .
-$$
-
-Three details make this robust rather than a heuristic:
-
-- **Online estimation on a PPL queue.** The PPL distribution drifts as the policy changes, so $\widehat{\Pr}(R{=}1\mid P<\tau)$ and $\widehat{\Pr}(R{=}0\mid P>\tau)$ are estimated over a queue of the **last two batches** — a bias/variance compromise between stale statistics and noisy ones.
-- **Conservative advantage judgment.** The gaps $\Delta_{\mathrm{EiS}}=\Pr(R{=}1\mid P<\tau)-\Pr(R{=}0\mid P<\tau)$ and $\Delta_{\mathrm{ErS}}=\Pr(R{=}0\mid P>\tau)-\Pr(R{=}1\mid P>\tau)$ are evaluated at the **95 % Wald confidence bounds** ($L_1-U_2$ and $L_4-U_3$). Requiring both to be positive is a one-sided test that each subspace is majority-pure; if no such $\tau$ exists, PSD simply **switches off**.
-- **Why the gate matters.** Early in training the PPL–correctness correlation is weak — the figure below shows activation rising from **48 %** (steps 1–50) to **100 %** (after step 100) as the correlation emerges, with $\tau^\ast$ drifting from 1.18 to 1.03.
-
-<div align="center">
-<img src="assets/fig6-psd-dynamics.png" width="88%" alt="PSD activation and threshold dynamics">
-</div>
-
-### 2. Bidirectional Reward Reallocation (BRR)
-
-PSD gives a *region*; BRR picks the *group* and touches **one single reward**. Only two of the four cells are actionable:
+**2. Target the dead groups.** Only two of the four cells are actionable — the ones where the policy is doing the wrong thing:
 
 | Group (uniform reward) | in **EiS** (low PPL) | in **ErS** (high PPL) |
 |:---|:---|:---|
-| **Hard** — all wrong | 🎯 *confidently wrong*: reward the **max-PPL** sample → entropy ↑, escape the rigid wrong mode | — already exploring; leave untouched |
-| **Easy** — all correct | — already exploiting; leave untouched | 🎯 *lucky but unsure*: penalize the **max-PPL** sample → entropy ↓, consolidate the reasoning path |
+| **Hard** — all wrong | 🎯 *confidently wrong*: reward the **max-PPL** sample → explore | — already exploring; leave untouched |
+| **Easy** — all correct | — already exploiting; leave untouched | 🎯 *lucky but unsure*: penalize the **max-PPL** sample → commit |
 
-Formally, with $m=\arg\max_i p_i$,
-
-$$
-\tilde r_i=\begin{cases}
-\mathbf{1}[i=m] & \forall i:\ r_i=0\ \text{ and }\ \overline{p}<\tau^\ast \quad\text{(hard group in EiS)}\\[4pt]
-\mathbf{1}[i\neq m] & \forall i:\ r_i=1\ \text{ and }\ \overline{p}>\tau^\ast \quad\text{(easy group in ErS)}\\[4pt]
-r_i & \text{degenerate group outside its target space (unchanged)}\\[4pt]
-0 & \text{mixed group (masked from the auxiliary objective)}
-\end{cases}
-$$
-
-and the two objectives are simply added:
-
-$$
-\mathcal J_{\mathrm{DiPO}}(\theta)=\mathcal J_{\mathrm{DAPO}}(\theta,R)+\alpha\,\mathcal J_{\mathrm{DAPO}}(\theta,\tilde R).
-$$
-
-**"Minimum impact" is structural, not a hyperparameter.** On extreme groups the verification advantage is identically zero, and on mixed groups $\tilde R$ is masked to zero — so the two terms have **disjoint support**. The $\alpha$-term can never fight the verification signal; it only fills the exact holes where the signal is missing. That is also why $\alpha$ is a scale, not a switch: $\alpha{=}0.1$ is optimal, while $\alpha{=}1.0$ over-weights a single reallocated sample (whose normalized advantage is already $\pm\sqrt{G-1}\approx2.6$).
-
----
-
-## 📐 Why it works
-
-The paper proves that the reallocation pushes entropy in the intended direction. Under a first-order Taylor expansion of the KL-regularized surrogate (logit → probability → entropy), the per-token entropy change is
-
-$$
-\Delta H_i^t=-\eta\,\hat A_i^t\bigl(B_i^t+F_i^t\bigr),
-\qquad
-B=\pi(o)\log\pi(o)+\pi(o)H,
-$$
-
-and averaging over the group, with the $F$-term treated as a distribution-level constant, collapses to
-
-$$
-\boxed{\ \Delta H_{\mathrm{avg}}\;\approx\;\eta\,\frac{\sqrt{G-1}}{G}\Bigl(\mathbb E_{i\neq m}[B]-\mathbb E[B_m]\Bigr)\ }
-$$
-
-for rewarding the max-PPL sample (the penalty case is the same expression with the sign flipped). Since $\mathrm{d}B/\mathrm{d}\pi=\log\pi+1+H>0$ whenever $\pi>e^{-1-H}$, and the max-PPL sample is by definition the lowest-probability one, $B_m$ is the smallest — hence:
-
-> **Proposition 1.** Rewarding the max-PPL response increases the average token entropy of the updated policy.
->
-> **Proposition 2.** Penalizing the max-PPL response decreases it.
-
-The mechanism is verified in isolation on Qwen3-0.6B, with the verification reward **discarded**: training on a pure max-PPL bonus drives entropy from $\sim2.5$ to $\sim12$, while a pure max-PPL penalty collapses it from $\sim0.85$ to $\sim0.03$.
-
-<div align="center">
-<img src="assets/fig5-entropy.png" width="88%" alt="Entropy verification of Proposition 1 and 2">
-</div>
-
-> The authors are explicit that this is a *trend* result: it is first-order, ignores clipping and cross-context updates, and the $F$-cancellation is an approximation. The empirical curve above is what turns the approximation into a usable knob.
+**3. Flip exactly one label.** Inside a targeted group, only the single highest-PPL rollout changes its reward. The auxiliary objective is added with a small coefficient ($\alpha = 0.1$), and by construction it has **no overlap** with the verifiable objective — so it fills the holes where the gradient is zero and can never fight the real reward signal.
 
 ---
 
@@ -159,7 +84,14 @@ The mechanism is verified in isolation on Qwen3-0.6B, with the verification rewa
 | Qwen3-8B-Base | 53.24 | 53.23 | 53.90 | 53.37 | **54.79** | +1.56 |
 | Qwen2.5-7B | 42.13 | 42.73 | 42.64 | 41.46 | **43.56** | +0.83 |
 
-DiPO is the best average on **all three** model scales, with the largest gains on the hardest benchmark (AIME24: **+2.92** on 4B, **+4.92** on 8B over DAPO). Gains grow with model capacity — plausibly because stronger models have a more reliable PPL–correctness correlation for PSD to exploit.
+DiPO is the best average on **all three** model scales, and it is also the best method on the two hardest benchmarks:
+
+| Benchmark | Qwen3-4B-Base (DAPO → DiPO) | Qwen3-8B-Base (DAPO → DiPO) |
+|:---|:--:|:--:|
+| AIME24 | 26.25 → **29.17** (+2.92) | 30.08 → **35.00** (+4.92) |
+| AIME25 | 23.75 → **24.58** (+0.83) | 25.83 → **27.50** (+1.67) |
+
+The gain grows with model capacity (4B: +1.12, 8B: +1.56), and it is concentrated where headroom actually exists — AIME-style competition problems — rather than on saturated benchmarks such as MATH (86.43 → 87.00) or MIN (44.34 → 44.76). Notably, DAPO w/ EL is a strong baseline that DiPO still beats by **+0.54 / +0.89** on 4B / 8B while adding no entropy-loss coefficient.
 
 ### Function calling — accuracy on BFCLv3
 
@@ -167,28 +99,16 @@ DiPO is the best average on **all three** model scales, with the largest gains o
 <img src="assets/table2-fc.png" width="94%" alt="Results on BFCLv3 function calling">
 </div>
 
-On the ToolRL codebase, DiPO improves **Multi-Turn** accuracy from 8.00 → **8.62** (Qwen2.5-3B) and 19.75 → **24.50** (Qwen2.5-7B), i.e. **+4.75** points on the 7B model — the metric that most directly rewards a *coherent, committed* multi-step plan, which is what the entropy-reducing half of BRR is designed to produce.
+| Model | Metric | ToolRL+GRPO | ToolRL+DAPO | **ToolRL+DiPO** |
+|:---|:---|:--:|:--:|:--:|
+| Qwen2.5-3B | Non-Live Acc | 81.58 | 82.19 | **83.42** |
+| | Live Acc | 73.78 | 69.43 | **73.06** |
+| | Multi-Turn Acc | 3.75 | 8.00 | **8.62** |
+| Qwen2.5-7B | Non-Live Acc | 86.17 | **87.10** | 86.21 |
+| | Live Acc | 74.90 | 76.31 | **76.83** |
+| | Multi-Turn Acc | 18.12 | 19.75 | **24.50** |
 
-### Ablation — both halves are necessary
-
-<div align="center">
-<img src="assets/table4-ablation.png" width="90%" alt="Ablation study">
-</div>
-
-The ablation is the most informative experiment in the paper, because **each component alone hurts**:
-
-| Setting | 4B AVG | 8B AVG | What it tells us |
-|:---|:--:|:--:|:---|
-| DAPO baseline | 49.43 | 53.23 | — |
-| + BRR only (no PSD) | 47.23 | 51.37 | **Blind** reward reallocation is worse than doing nothing: pushing *all* hard groups up and *all* easy groups down is harmful. |
-| PPL as reward + PSD | 49.62 | 52.56 | PSD alone recovers the loss but does not beat the baseline; raw PPL rewards are too violent. |
-| **DiPO (PSD + BRR)** | **50.55** | **54.79** | Targeting **and** gentle reallocation are both required. |
-
-<div align="center">
-<img src="assets/table3-alpha.png" width="86%" alt="Sensitivity to alpha">
-</div>
-
-$\alpha$ behaves exactly like a trust parameter: $0$ removes BRR, $1.0$ doubles down on a single reallocated sample and loses most of the gain, and $0.1$ is best on both 4B and 8B. DiPO is doing *surgery*, not reshaping.
+The decisive improvement is **Multi-Turn** accuracy: 8.00 → **8.62** on 3B and 19.75 → **24.50** on 7B (+4.75, a ~24 % relative gain over DAPO). Multi-turn calling is the setting that punishes incoherent planning — one bad tool call or one premature stop ruins the whole trajectory — which is exactly what committing to a confident path is supposed to fix. Live Acc also improves on both scales; the only regression is a small drop on 7B Non-Live (86.21 vs 87.10).
 
 ### Where the improvement comes from
 
@@ -196,18 +116,17 @@ $\alpha$ behaves exactly like a trust parameter: $0$ removes BRR, $1.0$ doubles 
 <img src="assets/fig3-ppl-curves.png" width="96%" alt="PPL distributions and training curves">
 </div>
 
-- **Left.** After training, DAPO's correct and error PPL distributions still overlap almost completely — hard samples keep no exploration capacity. Under DiPO, error samples are pushed into the high-PPL region while correct samples stay low-PPL: the two regimes become *separable*, which is precisely the state in which PSD can keep making fine-grained decisions.
-- **Right.** DiPO and DAPO track each other early, then DAPO's curve flattens around step 400–500 while DiPO keeps climbing (AIME24 peaks at **35.00** vs **30.08**). The plateau is the visible cost of zero-advantage groups; DiPO keeps an exploration valve open past that point.
+- **Left.** After training, DAPO's correct and error PPL distributions still overlap almost completely — hard samples never regain exploration capacity. Under DiPO, error samples are pushed into the high-PPL region while correct samples stay low-PPL: the two regimes become *separable*, which is the state in which fine-grained decisions are meaningful at all.
+- **Right.** DiPO and DAPO track each other early, then DAPO's curve flattens around step 400–500 while DiPO keeps climbing (AIME24 peaks at **35.00** vs **30.08**, AIME25 at **27.50** vs **25.83**). That plateau is the visible cost of zero-advantage groups; DiPO keeps an exploration valve open past the point where DAPO stalls.
 
 ---
 
 ## 🧠 Takeaways
 
-1. **Zero-advantage groups are the real bottleneck**, not reward design in general. A large share of the batch is invisible to GRPO-style updates.
-2. **Perplexity is a direction, not a value.** Using PPL as a reward magnitude injects variance; using it to choose *which* rollout gets the one available reward slot injects almost none.
-3. **A statistical gate is worth as much as the mechanism.** BRR without PSD loses to the baseline; the "is PPL actually predictive right now?" test is what makes the method safe.
-4. **Entropy is a controllable dial** if you can find the extremal sample — one flipped label moves the group's whole token-entropy trajectory.
-5. The objective's **support-disjoint construction** is arguably the paper's most reusable idea: add a shaped objective only where the verifiable objective is exactly zero, and the two can never conflict.
+1. **Zero-advantage groups are a real bottleneck**, not a bookkeeping detail — restoring signal to them is worth **+1 to +1.6** average points across model scales.
+2. **The gain is largest where exploration matters**: AIME24 (+2.92 / +4.92) and multi-turn tool calling (+24 % relative), and it saturates on benchmarks that are already nearly solved.
+3. **Perplexity should steer, not pay.** Using PPL to decide *which* rollout gets the one available reward slot keeps the reward distribution essentially intact, so training stays stable without an entropy-loss coefficient.
+4. **Cheap to apply**: one threshold estimate per step, one flipped label per dead group, one coefficient — a drop-in on top of any GRPO/DAPO pipeline.
 
 ---
 
@@ -224,8 +143,8 @@ This repository currently hosts the paper presentation above (README + figures).
   title     = {DiPO: Disentangled Perplexity Policy Optimization for
                Fine-grained Exploration-Exploitation Trade-Off},
   author    = {Li, Xiaofan and Yang, Ming and Ma, Zhiyuan and Ma, Shichao and
-             Du, Jintao and Cheng, Yu and Wang, Weiqiang and Zhang, Zhizhong and
-             Tan, Xin and Qu, Yanyun and Ma, Lizhuang and Xie, Yuan},
+               Du, Jintao and Cheng, Yu and Wang, Weiqiang and Zhang, Zhizhong and
+               Tan, Xin and Qu, Yanyun and Ma, Lizhuang and Xie, Yuan},
   booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
   year      = {2026}
 }
