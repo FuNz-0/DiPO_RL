@@ -78,20 +78,9 @@ DiPO is a thin, drop-in layer on top of DAPO. It never touches the verifiable re
 <img src="assets/table1-math.png" width="94%" alt="Main results on mathematical reasoning">
 </div>
 
-| Model | GRPO | DAPO | DAPO w/ EL | CDE | **DiPO** | Δ vs DAPO |
-|:---|:--:|:--:|:--:|:--:|:--:|:--:|
-| Qwen3-4B-Base | 48.92 | 49.43 | 50.01 | 49.08 | **50.55** | +1.12 |
-| Qwen3-8B-Base | 53.24 | 53.23 | 53.90 | 53.37 | **54.79** | +1.56 |
-| Qwen2.5-7B | 42.13 | 42.73 | 42.64 | 41.46 | **43.56** | +0.83 |
+DiPO is the best average on **all three** model scales — **50.55 / 54.79 / 43.56** against DAPO's 49.43 / 53.23 / 42.73, i.e. **+1.12 / +1.56 / +0.83**. It is also the best method on the two hardest benchmarks: on AIME24, DAPO → DiPO goes 26.25 → **29.17** on 4B and 30.08 → **35.00** on 8B; on AIME25, 23.75 → **24.58** and 25.83 → **27.50**.
 
-DiPO is the best average on **all three** model scales, and it is also the best method on the two hardest benchmarks:
-
-| Benchmark | Qwen3-4B-Base (DAPO → DiPO) | Qwen3-8B-Base (DAPO → DiPO) |
-|:---|:--:|:--:|
-| AIME24 | 26.25 → **29.17** (+2.92) | 30.08 → **35.00** (+4.92) |
-| AIME25 | 23.75 → **24.58** (+0.83) | 25.83 → **27.50** (+1.67) |
-
-The gain grows with model capacity (4B: +1.12, 8B: +1.56), and it is concentrated where headroom actually exists — AIME-style competition problems — rather than on saturated benchmarks such as MATH (86.43 → 87.00) or MIN (44.34 → 44.76). Notably, DAPO w/ EL is a strong baseline that DiPO still beats by **+0.54 / +0.89** on 4B / 8B while adding no entropy-loss coefficient.
+The gain grows with model capacity, and it is concentrated where headroom actually exists — AIME-style competition problems — rather than on saturated benchmarks such as MATH (86.43 → 87.00) or MIN (44.34 → 44.76). Notably, DAPO w/ EL is a strong baseline that DiPO still beats by **+0.54 / +0.89** on 4B / 8B while adding no entropy-loss coefficient.
 
 ### Function calling — accuracy on BFCLv3
 
@@ -99,16 +88,7 @@ The gain grows with model capacity (4B: +1.12, 8B: +1.56), and it is concentrate
 <img src="assets/table2-fc.png" width="94%" alt="Results on BFCLv3 function calling">
 </div>
 
-| Model | Metric | ToolRL+GRPO | ToolRL+DAPO | **ToolRL+DiPO** |
-|:---|:---|:--:|:--:|:--:|
-| Qwen2.5-3B | Non-Live Acc | 81.58 | 82.19 | **83.42** |
-| | Live Acc | 73.78 | 69.43 | **73.06** |
-| | Multi-Turn Acc | 3.75 | 8.00 | **8.62** |
-| Qwen2.5-7B | Non-Live Acc | 86.17 | **87.10** | 86.21 |
-| | Live Acc | 74.90 | 76.31 | **76.83** |
-| | Multi-Turn Acc | 18.12 | 19.75 | **24.50** |
-
-The decisive improvement is **Multi-Turn** accuracy: 8.00 → **8.62** on 3B and 19.75 → **24.50** on 7B (+4.75, a ~24 % relative gain over DAPO). Multi-turn calling is the setting that punishes incoherent planning — one bad tool call or one premature stop ruins the whole trajectory — which is exactly what committing to a confident path is supposed to fix. Live Acc also improves on both scales; the only regression is a small drop on 7B Non-Live (86.21 vs 87.10).
+The decisive improvement is **Multi-Turn** accuracy: 8.00 → **8.62** on 3B and 19.75 → **24.50** on 7B (+4.75, a ~24 % relative gain over DAPO). Multi-turn calling is the setting that punishes incoherent planning — one bad tool call or one premature stop ruins the whole trajectory — which is exactly what committing to a confident path is supposed to fix. Live Acc also improves on both scales (73.06 vs 69.43 on 3B, 76.83 vs 76.31 on 7B); the only regression is a small drop on 7B Non-Live (86.21 vs 87.10).
 
 ### Where the improvement comes from
 
